@@ -54,3 +54,9 @@ output.json
 prompt.txt
 response.txt
 unused/
+
+# Web application
+frontend/node_modules/
+frontend/dist/
+.venv-web/
+*.log
