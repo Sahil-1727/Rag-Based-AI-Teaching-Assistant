@@ -35,6 +35,7 @@ config.py
 # secrets
 config.py
 .env
+.deploy-secrets/
 
 # environment / editor
 .venv/

@@ -1,0 +1,10 @@
+.git
+.env
+.venv*
+node_modules
+frontend/node_modules
+frontend/dist
+jsons
+chroma_db
+*.joblib
+__pycache__

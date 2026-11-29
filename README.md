@@ -194,3 +194,70 @@ If the question isn't covered by the course (for example something unrelated), t
 - A small set of test questions to measure retrieval quality
 - Reranking the retrieved chunks
 - An agent layer (LangGraph) that decides when to search
+
+### Deployment branch: Gemini embeddings
+
+The default remains Ollama, so existing local configuration continues to work.
+To create the separate Gemini index, keep your key in `.env` and set:
+
+```dotenv
+EMBEDDING_PROVIDER=gemini
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+GEMINI_EMBEDDING_DIMENSIONS=768
+LLM_PROVIDER=gemini
+```
+
+Then run:
+
+```bash
+.venv-web/bin/python -m pip install -r requirements-web.txt
+.venv-web/bin/python index_gemini.py
+bash run-local.sh
+```
+
+Indexing sends transcript text to Google and consumes embedding quota. It saves
+progress after each batch and resumes on rerun. Requests are spaced 65 seconds apart
+(configurable with `GEMINI_INDEX_INTERVAL_SECONDS`). Temporary limits and upstream
+failures retry with backoff and Google’s retry delay, up to eight times per batch.
+Explicit daily quota limits stop with progress saved. The API rejects incomplete indexes.
+The `course_passages_gemini_45s`
+collection groups adjacent snippets into passages up to 45 seconds, without crossing
+lesson boundaries. For the current course this produces 362 passages from 7,252 snippets.
+The collection is separate from both the original `course_chunks` BGE-M3 collection
+and the earlier partial `course_chunks_gemini` index. Neither is deleted.
+Preview counts without network calls or database writes using:
+
+```bash
+.venv-web/bin/python index_gemini.py --dry-run
+```
+Changing the Gemini model or dimensions requires a fresh index at a different
+`CHROMA_PATH`; the API rejects mismatched indexes. Query and document task types
+follow Google's embedding API retrieval conventions.
+
+The existing relevance cutoff is provisional for Gemini: assess relevant and
+unrelated questions before publishing and tune `RAG_MAX_COSINE_DISTANCE`.
+Render configuration and packaging the index are still pending. No public
+hosting is created by these commands.
+
+### Render deployment (free demo)
+
+The Render blueprint uses Docker to build the React UI and FastAPI API into one
+service, then restores the completed `course_passages_gemini_45s` Chroma index
+into temporary runtime storage. Free Render storage is ephemeral, so startup
+restores the bundled index on each cold start. The archive is about 34 MB.
+
+Before pushing the deployment branch, package the local completed index:
+
+```bash
+./deploy/package_index.sh
+```
+
+Commit `deploy/coursewise-index.tar.gz` with the deployment code, push the branch,
+and create a Render Blueprint from `render.yaml`. Add `GEMINI_API_KEY` in Render's
+service environment. Never commit `.env`. Render free services sleep when idle;
+requests after sleep can take about a minute to wake. Gemini's free quota also
+limits daily answers. This is a hobby/demo setup, not guaranteed always-on hosting.
+
+The deployment config selects `gemini-3.1-flash-lite`; confirm this model is
+available to your Google AI Studio project before deploying. The React app and API
+share one origin, and no separate frontend URL or CORS configuration is needed.

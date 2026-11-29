@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from backend import embeddings
 
 ROOT = Path(__file__).resolve().parent.parent
 VIDEO_CATALOG = json.loads((ROOT / "course_videos.json").read_text(encoding="utf-8"))
@@ -50,7 +53,12 @@ def collection():
     import chromadb
 
     client = chromadb.PersistentClient(path=str(CHROMA_PATH))
-    return client.get_collection("course_chunks")
+    result = client.get_collection(embeddings.collection_name())
+    if embeddings.provider() == "gemini" and any((result.metadata or {}).get(k) != v for k, v in embeddings.signature().items()):
+        raise RuntimeError("Index embedding configuration does not match. Rebuild the Gemini index.")
+    if embeddings.provider() == "gemini" and not (result.metadata or {}).get("indexing_complete"):
+        raise RuntimeError("Gemini indexing is incomplete. Resume index_gemini.py.")
+    return result
 
 
 def video_metadata(number, start=0):
@@ -123,6 +131,7 @@ def generate_answer(client, prompt):
             f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
             headers={"x-goog-api-key": api_key},
             json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
+            timeout=httpx.Timeout(float(os.getenv("GEMINI_TIMEOUT_SECONDS", "120")), connect=10),
         )
         if response.status_code == 429:
             raise HTTPException(429, "Gemini's rate limit or quota was reached. Check your Google API quota and try again later.")
@@ -138,7 +147,7 @@ def generate_answer(client, prompt):
             raise HTTPException(502, "Gemini could not complete this answer. Try rephrasing your question.")
         return "\n".join(p["text"] for p in candidate.get("content", {}).get("parts", []) if p.get("text") and not p.get("thought")).strip()
     except httpx.TimeoutException as exc:
-        raise HTTPException(504, "Gemini took too long to respond. Please try again.") from exc
+        raise HTTPException(504, f"Gemini did not respond within {os.getenv('GEMINI_TIMEOUT_SECONDS', '120')} seconds. Please retry; check Google AI Studio usage if it repeats.") from exc
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         # Avoid logging upstream payloads or credentials on provider failures.
         raise HTTPException(503, "Could not get an answer from Gemini. Check your internet connection and API configuration.") from exc
@@ -155,6 +164,8 @@ def health():
     embedding_ready = False
     generation_ready = False
     try:
+        if embeddings.provider() == "gemini" and provider == "gemini":
+            raise ValueError("No local models required")
         response = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=3)
         response.raise_for_status()
         models = {m["name"] for m in response.json().get("models", [])}
@@ -167,6 +178,8 @@ def health():
     if provider == "gemini":
         # This is a configuration check, not a paid remote generation request.
         generation_ready = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    if embeddings.provider() == "gemini":
+        embedding_ready = bool(os.getenv("GEMINI_API_KEY", "").strip())
     model_ready = embedding_ready and generation_ready
     return {"status": "ok", "index_ready": index_ready, "models_ready": model_ready, "embedding_ready": embedding_ready, "generation_ready": generation_ready, "generation_verified": provider == "ollama" and generation_ready, "llm_provider": provider, "ready": index_ready and model_ready, "auth_required": bool(os.getenv("APP_ACCESS_TOKEN"))}
 
@@ -203,19 +216,39 @@ def answer_question(question: str, lesson_number: str | None):
         index = collection()
         count = index.count()
     except Exception as exc:
-        raise HTTPException(503, "The course search index is unavailable. Run preprocess_json.py to create it, then try again.") from exc
+        script = "index_gemini.py" if embeddings.provider() == "gemini" else "preprocess_json.py"
+        raise HTTPException(503, f"The course search index is unavailable or uses a different embedding configuration. Run {script} to create it, then try again.") from exc
     if count == 0:
         raise HTTPException(503, "The course search index is empty. Run preprocess_json.py first.")
     try:
         # A stalled provider should return a visible error promptly, not spin forever.
         with httpx.Client(timeout=httpx.Timeout(45, connect=5)) as client:
-            embedding = client.post(f"{OLLAMA_URL}/api/embed", json={"model": EMBED_MODEL, "input": [question]})
-            embedding.raise_for_status()
-            query = {"query_embeddings": [embedding.json()["embeddings"][0]], "n_results": min(5, count), "include": ["documents", "metadatas", "distances"]}
+            request_started = time.perf_counter()
+            stage_started = request_started
+            if embeddings.provider() == "gemini":
+                vector = embeddings.embed(client, question, "RETRIEVAL_QUERY")
+            else:
+                embedding = client.post(f"{OLLAMA_URL}/api/embed", json={"model": EMBED_MODEL, "input": [question]})
+                embedding.raise_for_status()
+                vector = embedding.json()["embeddings"][0]
+            embedding_seconds = time.perf_counter() - stage_started
+            stage_started = time.perf_counter()
+            query = {"query_embeddings": [vector], "n_results": min(20, count), "include": ["documents", "metadatas", "distances"]}
             if lesson_number:
                 query["where"] = {"number": lesson_number}
             results = index.query(**query)
-            sources = [clean_chunk({**m, "text": d}) for m, d in zip(results["metadatas"][0], results["documents"][0])]
+            search_seconds = time.perf_counter() - stage_started
+            candidates = [clean_chunk({**m, "text": d}) for m, d in zip(results["metadatas"][0], results["documents"][0])]
+            # Re-rank the semantic candidates using meaningful question terms.
+            # This helps specific queries (e.g. text color) surface passages that
+            # explicitly mention the requested concept instead of generic CSS context.
+            stop = {"what", "how", "where", "when", "does", "can", "the", "for", "with", "from", "this", "that", "are", "is", "in", "to", "a", "an", "i", "do", "you", "it", "of"}
+            terms = {w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 1 and w not in stop}
+            def rank(source):
+                words = set(re.findall(r"[a-z0-9]+", (source["title"] + " " + source["text"]).lower()))
+                overlap = len(terms & words) / max(1, len(terms))
+                return overlap
+            sources = sorted(candidates, key=rank, reverse=True)[:5]
             if not sources:
                 raise HTTPException(404, "No transcript excerpts were found for this lesson.")
             # Chroma cosine distance is lower for closer matches. Nearest-neighbour
@@ -239,7 +272,10 @@ def answer_question(question: str, lesson_number: str | None):
                 f'EXCERPTS:\n{json.dumps([{"citation": i + 1, **s} for i, s in enumerate(sources)], ensure_ascii=False)}'
                 f'\n\nQUESTION:\n{question}\n\nANSWER:'
             )
+            stage_started = time.perf_counter()
             answer = generate_answer(client, prompt)
+            generation_seconds = time.perf_counter() - stage_started
+            log.info("ask_timing embedding=%.2fs search=%.2fs generation=%.2fs total=%.2fs provider=%s", embedding_seconds, search_seconds, generation_seconds, time.perf_counter() - request_started, llm_provider())
             if not answer:
                 raise HTTPException(502, "The model returned an empty answer. Please try again.")
             if answer.strip().strip('"') == "That topic is not covered in this course.":

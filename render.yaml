@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: coursewise
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: INDEX_PASSPHRASE
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: GEMINI_EMBEDDING_DIMENSIONS
+        value: "768"
+      - key: GEMINI_TIMEOUT_SECONDS
+        value: "120"
+      - key: RAG_MAX_COSINE_DISTANCE
+        value: "0.35"

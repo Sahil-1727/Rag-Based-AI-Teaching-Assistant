@@ -16,6 +16,29 @@ CHUNKS = [
 
 
 class WebTests(unittest.TestCase):
+    def test_gemini_embedding_payload_and_quota_handling(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "synthetic", "GEMINI_EMBEDDING_DIMENSIONS": "2"}):
+            client = MagicMock()
+            client.post.return_value = MagicMock(status_code=200, json=lambda: {"embedding": {"values": [0.1, 0.2]}})
+            vector = server.embeddings.embed(client, "HTML", "RETRIEVAL_QUERY")
+            self.assertEqual(vector, [0.1, 0.2])
+            self.assertEqual(client.post.call_args.kwargs["json"]["taskType"], "RETRIEVAL_QUERY")
+            self.assertEqual(client.post.call_args.kwargs["json"]["outputDimensionality"], 2)
+            client.post.return_value.status_code = 429
+            with self.assertRaises(server.HTTPException) as raised:
+                server.embeddings.embed(client, "HTML", "RETRIEVAL_DOCUMENT")
+            self.assertEqual(raised.exception.status_code, 429)
+
+    @patch.object(server, "collection")
+    def test_gemini_queries_do_not_call_ollama(self, get_collection):
+        get_collection.return_value.count.return_value = 1
+        get_collection.return_value.query.return_value = {"documents": [[CHUNKS[0]["text"]]], "metadatas": [[CHUNKS[0]]], "distances": [[0.1]]}
+        with patch.dict(os.environ, {"EMBEDDING_PROVIDER": "gemini", "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "synthetic"}), patch.object(server.httpx, "Client") as http, patch.object(server.embeddings, "embed", return_value=[0.1, 0.2]) as embed, patch.object(server, "generate_answer", return_value="HTML [1]"):
+            response = self.client.post("/api/ask", json={"question": "HTML?"})
+            self.assertEqual(response.status_code, 200)
+            embed.assert_called_once_with(http.return_value.__enter__.return_value, "HTML?", "RETRIEVAL_QUERY")
+            http.return_value.__enter__.return_value.post.assert_not_called()
+
     def setUp(self):
         self.env = patch.dict(os.environ, {"APP_ACCESS_TOKEN": "", "LLM_PROVIDER": "ollama", "GEMINI_API_KEY": ""})
         self.env.start()
@@ -80,7 +103,7 @@ class WebTests(unittest.TestCase):
             response = self.client.post("/api/ask", json={"question": "What is a body?", "lesson": "3"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["answer"], "The body holds content. [2]")
-        self.assertEqual(response.json()["sources"][1]["start"], 90)
+        self.assertEqual(response.json()["sources"][0]["start"], 90)
         self.assertEqual(index.query.call_args.kwargs["where"], {"number": "3"})
 
     @patch.object(server, "collection")
