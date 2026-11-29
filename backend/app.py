@@ -181,7 +181,7 @@ def health():
     if embeddings.provider() == "gemini":
         embedding_ready = bool(os.getenv("GEMINI_API_KEY", "").strip())
     model_ready = embedding_ready and generation_ready
-    return {"status": "ok", "index_ready": index_ready, "models_ready": model_ready, "embedding_ready": embedding_ready, "generation_ready": generation_ready, "generation_verified": provider == "ollama" and generation_ready, "llm_provider": provider, "ready": index_ready and model_ready, "auth_required": bool(os.getenv("APP_ACCESS_TOKEN"))}
+    return {"status": "ok", "index_ready": index_ready, "models_ready": model_ready, "embedding_ready": embedding_ready, "embedding_provider": embeddings.provider(), "generation_ready": generation_ready, "generation_verified": provider == "ollama" and generation_ready, "llm_provider": provider, "ready": index_ready and model_ready, "auth_required": bool(os.getenv("APP_ACCESS_TOKEN"))}
 
 
 @app.get("/api/course", dependencies=[Depends(authorize)])
