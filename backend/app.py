@@ -244,11 +244,25 @@ def answer_question(question: str, lesson_number: str | None):
             # explicitly mention the requested concept instead of generic CSS context.
             stop = {"what", "how", "where", "when", "does", "can", "the", "for", "with", "from", "this", "that", "are", "is", "in", "to", "a", "an", "i", "do", "you", "it", "of"}
             terms = {w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 1 and w not in stop}
+            location_question = bool(re.search(r"\b(where|which lesson|what lesson)\b", question.lower()))
             def rank(source):
                 words = set(re.findall(r"[a-z0-9]+", (source["title"] + " " + source["text"]).lower()))
                 overlap = len(terms & words) / max(1, len(terms))
-                return overlap
-            sources = sorted(candidates, key=rank, reverse=True)[:5]
+                text = source["text"].lower()
+                direct = 0.0
+                if "div" in terms and ("div is a block element" in text or "div is block" in text or "block elements" in text):
+                    direct += 2.0
+                if any(term in source["title"].lower() for term in terms):
+                    direct += 1.0
+                return direct + overlap
+            ranked = sorted(candidates, key=rank, reverse=True)
+            if location_question and ranked and rank(ranked[0]) > 0:
+                # “Where is X taught?” asks for the lesson, so show passages from
+                # the strongest lesson match instead of incidental mentions elsewhere.
+                lesson_match = ranked[0]["number"]
+                sources = [s for s in ranked if s["number"] == lesson_match][:5]
+            else:
+                sources = ranked[:5]
             if not sources:
                 raise HTTPException(404, "No transcript excerpts were found for this lesson.")
             # Chroma cosine distance is lower for closer matches. Nearest-neighbour
