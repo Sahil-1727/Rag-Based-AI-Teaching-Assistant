@@ -233,7 +233,7 @@ def answer_question(question: str, lesson_number: str | None):
                 vector = embedding.json()["embeddings"][0]
             embedding_seconds = time.perf_counter() - stage_started
             stage_started = time.perf_counter()
-            query = {"query_embeddings": [vector], "n_results": min(20, count), "include": ["documents", "metadatas", "distances"]}
+            query = {"query_embeddings": [vector], "n_results": min(30, count), "include": ["documents", "metadatas", "distances"]}
             if lesson_number:
                 query["where"] = {"number": lesson_number}
             results = index.query(**query)
@@ -244,23 +244,24 @@ def answer_question(question: str, lesson_number: str | None):
             # explicitly mention the requested concept instead of generic CSS context.
             stop = {"what", "how", "where", "when", "does", "can", "the", "for", "with", "from", "this", "that", "are", "is", "in", "to", "a", "an", "i", "do", "you", "it", "of"}
             terms = {w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 1 and w not in stop}
-            location_question = bool(re.search(r"\b(where|which lesson|what lesson)\b", question.lower()))
+            location_question = bool(re.search(r"\b(where|which|what lesson|what video|what part)\b", question.lower()) and re.search(r"\b(taught|covered|explained|learn|find|lesson|video|discussed)\b", question.lower()))
             def rank(source):
-                words = set(re.findall(r"[a-z0-9]+", (source["title"] + " " + source["text"]).lower()))
-                overlap = len(terms & words) / max(1, len(terms))
+                title = source["title"].lower()
                 text = source["text"].lower()
-                direct = 0.0
-                if "div" in terms and ("div is a block element" in text or "div is block" in text or "block elements" in text):
-                    direct += 2.0
-                if any(term in source["title"].lower() for term in terms):
-                    direct += 1.0
+                words = set(re.findall(r"[a-z0-9]+", title + " " + text))
+                overlap = len(terms & words) / max(1, len(terms))
+                title_hits = sum(term in set(re.findall(r"[a-z0-9]+", title)) for term in terms)
+                # Reward passages that define or teach the queried term, not just
+                # incidental mentions while explaining a neighboring topic.
+                definition_hits = sum(bool(re.search(rf"\b{re.escape(term)}\b.{{0,45}}\b(is|means|refers|used|called|element|property|tag|selector)\b", text)) for term in terms)
+                direct = title_hits * 2.0 + definition_hits * 1.5
                 return direct + overlap
             ranked = sorted(candidates, key=rank, reverse=True)
             if location_question and ranked and rank(ranked[0]) > 0:
-                # “Where is X taught?” asks for the lesson, so show passages from
-                # the strongest lesson match instead of incidental mentions elsewhere.
+                # Location questions need the lesson that teaches the concept;
+                # suppress incidental matches from unrelated lessons.
                 lesson_match = ranked[0]["number"]
-                sources = [s for s in ranked if s["number"] == lesson_match][:5]
+                sources = [s for s in ranked if s["number"] == lesson_match and rank(s) >= rank(ranked[0]) * 0.45][:5]
             else:
                 sources = ranked[:5]
             if not sources:
