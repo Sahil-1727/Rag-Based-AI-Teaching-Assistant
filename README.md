@@ -261,3 +261,9 @@ limits daily answers. This is a hobby/demo setup, not guaranteed always-on hosti
 The deployment config selects `gemini-3.1-flash-lite`; confirm this model is
 available to your Google AI Studio project before deploying. The React app and API
 share one origin, and no separate frontend URL or CORS configuration is needed.
+
+The public `/api/ask` endpoint allows 8 questions per client per minute, 40 per
+client per rolling day, and 200 total per rolling day. Excess requests return
+HTTP 429 with a `Retry-After` header. These in-memory counters reset when the
+service restarts; for stronger abuse protection, use an edge rate limiter or
+enable `APP_ACCESS_TOKEN` for a private demo.

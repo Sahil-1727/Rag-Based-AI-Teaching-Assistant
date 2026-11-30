@@ -12,13 +12,14 @@ from functools import lru_cache
 from pathlib import Path
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from backend import embeddings
+from backend.rate_limit import QuestionLimiter
 
 ROOT = Path(__file__).resolve().parent.parent
 VIDEO_CATALOG = json.loads((ROOT / "course_videos.json").read_text(encoding="utf-8"))
@@ -30,6 +31,7 @@ CHROMA_PATH = Path(os.getenv("CHROMA_PATH", str(ROOT / "chroma_db")))
 TRANSCRIPTS_PATH = Path(os.getenv("TRANSCRIPTS_PATH", str(ROOT / "jsons")))
 log = logging.getLogger(__name__)
 model_slot = threading.BoundedSemaphore(1)
+question_limiter = QuestionLimiter()
 
 app = FastAPI(title="Coursewise", version="1.0.0")
 origins = [s.strip() for s in os.getenv("ALLOWED_ORIGINS", "").split(",") if s.strip()]
@@ -310,13 +312,22 @@ def answer_question(question: str, lesson_number: str | None):
 
 
 @app.post("/api/ask", dependencies=[Depends(authorize)])
-def ask(payload: Question):
+def ask(payload: Question, request: Request):
     question = payload.question.strip()
     if not question:
         raise HTTPException(422, "Please enter a question.")
     if not model_slot.acquire(blocking=False):
         raise HTTPException(429, "The assistant is answering another question. Please try again shortly.")
     try:
+        client_id = request.client.host if request.client else "unknown"
+        allowed, retry_after = question_limiter.check_and_record(client_id)
+        if not allowed:
+            wait = f"{retry_after} seconds" if retry_after < 60 else f"about {(retry_after + 59) // 60} minutes"
+            raise HTTPException(
+                429,
+                f"Question limit reached. Please try again in {wait}.",
+                headers={"Retry-After": str(retry_after)},
+            )
         return answer_question(question, payload.lesson)
     finally:
         model_slot.release()
